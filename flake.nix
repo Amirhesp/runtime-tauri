@@ -124,6 +124,9 @@
             # GTK schema lookup for the nix webkit; GSETTINGS_SCHEMAS_PATH is
             # filled by the glib setup hook from the schemas in `packages`.
             export XDG_DATA_DIRS=$GSETTINGS_SCHEMAS_PATH:$XDG_DATA_DIRS
+            # The @tauri-apps/cli >= 2.13 native binary links liblzma.so.5. A nix
+            # Node loads it without the host library path, so supply xz's.
+            export LD_LIBRARY_PATH=${pkgs.xz.out}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
           '';
 
           androidPackages = [ androidSdk ] ++ (with pkgs; [
