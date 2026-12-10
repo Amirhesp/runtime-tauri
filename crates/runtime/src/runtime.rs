@@ -30,7 +30,7 @@ use tokio::sync::broadcast;
 /// Slim wrapper around holochain Conductor with calls wrapping AdminInterfaceApi requests
 #[derive(Clone)]
 pub struct Runtime {
-    conductor: ConductorHandle,
+    pub(crate) conductor: ConductorHandle,
 
     // --- Phase 3: controllable boot / hc-auth / restart-keeping-lair ---
     /// The lair keystore client, spawned in-proc *before* the conductor and
