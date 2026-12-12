@@ -71,13 +71,16 @@ impl Runtime {
     /// return an error, as the update has happened: it is reported as
     /// [`AppRestart::Failed`], and the caller has to enable the app.
     ///
-    /// The conductor does not support concurrent coordinator updates, so callers
-    /// must not run this concurrently for the same app.
+    /// Calls are serialized, from reading the app to the end of the restart, as
+    /// the conductor does not support concurrent coordinator updates. A clone
+    /// cell created through another path while an update runs may keep its old
+    /// coordinators; the next call updates it.
     pub async fn update_app_coordinators(
         &self,
         installed_app_id: InstalledAppId,
         happ_bytes: &[u8],
     ) -> RuntimeResult<CoordinatorUpdateOutcome> {
+        let _lock = self.coordinator_update_lock.lock().await;
         self.conductor.check_running()?;
         let app = self
             .conductor
@@ -495,6 +498,37 @@ mod test {
             .handle_app_request(APP_ID.into(), AppRequest::CallZome(Box::new(signed)))
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_concurrent_calls_update_once() {
+        let tmp_dir = TempDir::new().unwrap();
+        let runtime = new_runtime(&tmp_dir).await;
+        let app = install_enabled(&runtime, test_happ_bytes()).await;
+        let cell_id = cell_ids(&app)[0].clone();
+
+        let happ = test_happ(&[ZomeKind::Coordinator], "v2", 0);
+        // A second handle, as another window or task would hold.
+        let other = runtime.clone();
+        let (first, second) = tokio::join!(
+            runtime.update_app_coordinators(APP_ID.into(), &happ),
+            other.update_app_coordinators(APP_ID.into(), &happ),
+        );
+
+        // One call updates the app; the other, run after it, finds it up to date.
+        let mut outcomes = [first.unwrap(), second.unwrap()];
+        outcomes.sort_by_key(|o| matches!(o, CoordinatorUpdateOutcome::UpToDate));
+        assert_eq!(
+            outcomes,
+            [
+                CoordinatorUpdateOutcome::Updated {
+                    cells: vec![cell_id.clone()],
+                    restart: AppRestart::Restarted
+                },
+                CoordinatorUpdateOutcome::UpToDate,
+            ]
+        );
+        assert_eq!(app_info(&runtime).await.status, AppStatus::Enabled);
     }
 
     #[tokio::test(flavor = "multi_thread")]
