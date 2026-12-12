@@ -284,9 +284,9 @@ mod test {
     use crate::{RuntimeConfig, RuntimeNetworkConfig};
     use holochain::conductor::api::{AppInfo, AppRequest, AppResponse};
     use holochain::prelude::{
-        AppBundleSource, AppManifest, CloneCellId, CreateCloneCellPayload, DisableCloneCellPayload,
-        DisabledAppReason, DnaManifest, ExternIO, InstallAppPayload, Nonce256Bits, Timestamp,
-        ZomeCallParams,
+        AppBundleSource, AppManifest, AppManifestV0, CloneCellId, CreateCloneCellPayload,
+        DisableCloneCellPayload, DisabledAppReason, DnaManifest, DnaManifestV0, ExternIO,
+        InstallAppPayload, Nonce256Bits, Timestamp, ZomeCallParams,
     };
     use sodoken::LockedArray;
     use std::collections::HashMap;
@@ -358,6 +358,35 @@ mod test {
         wasm.push(name.len() as u8 + 1); // section size: the name's length byte and the name
         wasm.push(name.len() as u8);
         wasm.extend_from_slice(name.as_bytes());
+    }
+
+    /// The test hApp with its app and DNA manifests edited by `edit`. Wasm that
+    /// the edited DNA manifest no longer refers to is left out.
+    fn edited_test_happ(edit: impl FnOnce(&mut AppManifestV0, &mut DnaManifestV0)) -> Vec<u8> {
+        let app = AppBundle::unpack(test_happ_bytes().as_slice())
+            .unwrap()
+            .into_inner();
+        let AppManifest::V0(mut manifest) = app.manifest().clone();
+        let dna_path = manifest.roles[0].dna.path.clone().unwrap();
+        let dna = DnaBundle::unpack(app.get_resource(&dna_path).unwrap().as_ref()).unwrap();
+        let DnaManifest::V0(mut dna_manifest) = dna.manifest().0.clone();
+
+        edit(&mut manifest, &mut dna_manifest);
+
+        let paths: Vec<_> = dna_manifest.all_zomes().map(|z| z.path.clone()).collect();
+        let resources: Vec<_> = dna
+            .get_all_resources()
+            .into_iter()
+            .filter(|(path, _)| paths.contains(path))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        let dna =
+            DnaBundle::new(DnaManifest::V0(dna_manifest).try_into().unwrap(), resources).unwrap();
+        AppBundle::new(AppManifest::V0(manifest), [(dna_path, dna)])
+            .unwrap()
+            .pack()
+            .unwrap()
+            .to_vec()
     }
 
     async fn new_runtime(tmp_dir: &TempDir) -> Runtime {
@@ -605,6 +634,50 @@ mod test {
         let app = app_info(&runtime).await;
         assert_eq!(app.status, AppStatus::Enabled);
         assert_eq!(cell_ids(&app), vec![cell_id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_leaves_app_untouched_when_roles_differ() {
+        let tmp_dir = TempDir::new().unwrap();
+        let runtime = new_runtime(&tmp_dir).await;
+        let app = install_enabled(&runtime, test_happ_bytes()).await;
+        let cell_id = cell_ids(&app)[0].clone();
+        let before = dna_def(&runtime, &cell_id).await;
+
+        let happ = edited_test_happ(|manifest, _| manifest.roles[0].name = "other".into());
+        let outcome = runtime
+            .update_app_coordinators(APP_ID.into(), &happ)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CoordinatorUpdateOutcome::Incompatible { .. }
+        ));
+        assert_eq!(dna_def(&runtime, &cell_id).await, before);
+        assert_eq!(app_info(&runtime).await.status, AppStatus::Enabled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_keeps_coordinators_the_bundle_drops() {
+        let tmp_dir = TempDir::new().unwrap();
+        let runtime = new_runtime(&tmp_dir).await;
+        let app = install_enabled(&runtime, test_happ_bytes()).await;
+        let cell_id = cell_ids(&app)[0].clone();
+        let before = dna_def(&runtime, &cell_id).await;
+
+        let happ = edited_test_happ(|_, dna_manifest| dna_manifest.coordinator.zomes.clear());
+        let outcome = runtime
+            .update_app_coordinators(APP_ID.into(), &happ)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, CoordinatorUpdateOutcome::UpToDate);
+        assert_eq!(dna_def(&runtime, &cell_id).await, before);
+        assert!(matches!(
+            call_get_test_entries(&runtime, &cell_id).await,
+            AppResponse::ZomeCalled(_)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
