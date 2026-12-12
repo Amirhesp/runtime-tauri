@@ -9,7 +9,7 @@ mod runtime;
 pub use runtime::*;
 
 mod coordinator_update;
-pub use coordinator_update::CoordinatorUpdateOutcome;
+pub use coordinator_update::{AppRestart, CoordinatorUpdateOutcome};
 
 pub mod hc_auth;
 pub use hc_auth::{HcAuthConfig, HcAuthStatus};

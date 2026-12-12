@@ -25,13 +25,29 @@ pub enum CoordinatorUpdateOutcome {
     /// The coordinator zomes of these cells were replaced by the bundle's.
     Updated {
         cells: Vec<CellId>,
-        /// Whether the app was disabled and enabled again to run the new code.
-        /// Only an enabled app is restarted; a disabled app stays disabled.
-        restarted: bool,
+        /// Whether the app now runs the new code.
+        restart: AppRestart,
     },
 
     /// The bundle does not match the installed app, which was left untouched.
     Incompatible { reason: String },
+}
+
+/// Whether an app was restarted to run its updated coordinator zomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppRestart {
+    /// The app was enabled, and was disabled and enabled again: it runs the new code.
+    Restarted,
+
+    /// The app was disabled and stays disabled. It runs the new code once enabled.
+    NotEnabled,
+
+    /// The coordinator zomes were updated, but restarting the app failed, so it
+    /// may be left disabled. Enable it with [`Runtime::enable_app`] (disabling
+    /// it first if it is still enabled) to run the new code. Calling
+    /// [`Runtime::update_app_coordinators`] again would not, as the cells
+    /// already match the bundle.
+    Failed { error: String },
 }
 
 /// The coordinator zomes to replace in one cell.
@@ -51,7 +67,9 @@ impl Runtime {
     /// bundle's own network seed and properties are never applied.
     ///
     /// If anything was updated and the app is enabled, it is disabled and enabled
-    /// again so its cells run the new code.
+    /// again so its cells run the new code. A failed restart does not make this
+    /// return an error, as the update has happened: it is reported as
+    /// [`AppRestart::Failed`], and the caller has to enable the app.
     ///
     /// The conductor does not support concurrent coordinator updates, so callers
     /// must not run this concurrently for the same app.
@@ -141,26 +159,36 @@ impl Runtime {
             cells.push(cell_id);
         }
 
-        let restarted = app.status == AppStatus::Enabled;
-        if restarted {
-            self.restart_app(installed_app_id.clone()).await?;
-        }
+        // The update has happened, so a failed restart is reported in the
+        // outcome rather than as an error: the caller has to enable the app.
+        let restart = if app.status == AppStatus::Enabled {
+            match self.restart_app(installed_app_id.clone()).await {
+                Ok(()) => AppRestart::Restarted,
+                Err(e) => {
+                    warn!(
+                        "Updated the coordinator zomes of app {installed_app_id}, \
+                         but failed to restart it: {e}"
+                    );
+                    AppRestart::Failed {
+                        error: e.to_string(),
+                    }
+                }
+            }
+        } else {
+            AppRestart::NotEnabled
+        };
 
         info!(
-            "Updated the coordinator zomes of app {installed_app_id} in {} cell(s), restarted: {restarted}",
+            "Updated the coordinator zomes of app {installed_app_id} in {} cell(s), restart: {restart:?}",
             cells.len()
         );
-        Ok(CoordinatorUpdateOutcome::Updated { cells, restarted })
+        Ok(CoordinatorUpdateOutcome::Updated { cells, restart })
     }
 
     /// Disable and enable an app, so its cells start again with their current code.
     async fn restart_app(&self, installed_app_id: InstalledAppId) -> RuntimeResult<()> {
         self.disable_app(installed_app_id.clone()).await?;
-        if let Err(e) = self.enable_app(installed_app_id.clone()).await {
-            // The app was enabled before, so don't leave it disabled after one failed attempt.
-            warn!("Failed to enable app {installed_app_id} after updating its coordinator zomes, retrying: {e}");
-            self.enable_app(installed_app_id).await?;
-        }
+        self.enable_app(installed_app_id).await?;
         Ok(())
     }
 }
@@ -502,7 +530,7 @@ mod test {
             outcome,
             CoordinatorUpdateOutcome::Updated {
                 cells: vec![cell_id.clone()],
-                restarted: true
+                restart: AppRestart::Restarted
             }
         );
         let after = dna_def(&runtime, &cell_id).await;
@@ -580,7 +608,7 @@ mod test {
             outcome,
             CoordinatorUpdateOutcome::Updated {
                 cells: vec![cell_id.clone()],
-                restarted: false
+                restart: AppRestart::NotEnabled
             }
         );
         assert_eq!(
@@ -623,7 +651,7 @@ mod test {
             outcome,
             CoordinatorUpdateOutcome::Updated {
                 cells: cells.clone(),
-                restarted: true
+                restart: AppRestart::Restarted
             }
         );
         assert_eq!(cell_ids(&app_info(&runtime).await), cells);
