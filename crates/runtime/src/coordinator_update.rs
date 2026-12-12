@@ -1,10 +1,5 @@
-//! Update the coordinator zomes of an installed app in place.
-//!
-//! The conductor keeps running the coordinator zomes an app was installed with.
-//! When a new version of the app bundles a hApp whose coordinators changed but
-//! whose integrity zomes did not, [`Runtime::update_app_coordinators`] swaps the
-//! changed coordinators into every cell of the installed app. The app is never
-//! reinstalled, so its DNA hashes, source chains and networks stay as they are.
+//! Update the coordinator zomes of an installed app in place, without
+//! reinstalling it, so its DNA hashes and source chains stay as they are.
 
 use crate::{ConductorError, Runtime, RuntimeError, RuntimeResult};
 use holochain::conductor::api::CellInfo;
@@ -17,6 +12,7 @@ use log::{info, warn};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What [`Runtime::update_app_coordinators`] did.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorUpdateOutcome {
     /// The installed coordinator zomes already match the bundle.
@@ -42,11 +38,8 @@ pub enum AppRestart {
     /// The app was disabled and stays disabled. It runs the new code once enabled.
     NotEnabled,
 
-    /// The coordinator zomes were updated, but restarting the app failed, so it
-    /// may be left disabled. Enable it with [`Runtime::enable_app`] (disabling
-    /// it first if it is still enabled) to run the new code. Calling
-    /// [`Runtime::update_app_coordinators`] again would not, as the cells
-    /// already match the bundle.
+    /// Restarting failed, so the app may be left disabled. Enable it with
+    /// [`Runtime::enable_app`] to run the new code.
     Failed { error: String },
 }
 
@@ -60,21 +53,13 @@ struct CellUpdate {
 impl Runtime {
     /// Update the coordinator zomes of an installed app to those in a hApp bundle.
     ///
-    /// Every provisioned and cloned cell is compared with the bundle, and only the
-    /// coordinator zomes that differ are replaced. Nothing is changed unless, for
-    /// every cell, the bundle's integrity zomes are identical and the bundle's DNA,
-    /// given the cell's installed modifiers, hashes to the cell's DNA hash. The
-    /// bundle's own network seed and properties are never applied.
+    /// Only the coordinators that differ are replaced, in every provisioned and
+    /// cloned cell. Nothing changes unless the bundle has exactly the app's roles
+    /// and identical integrity zomes; coordinators the bundle drops stay installed.
     ///
-    /// If anything was updated and the app is enabled, it is disabled and enabled
-    /// again so its cells run the new code. A failed restart does not make this
-    /// return an error, as the update has happened: it is reported as
-    /// [`AppRestart::Failed`], and the caller has to enable the app.
-    ///
-    /// Calls are serialized, from reading the app to the end of the restart, as
-    /// the conductor does not support concurrent coordinator updates. A clone
-    /// cell created through another path while an update runs may keep its old
-    /// coordinators; the next call updates it.
+    /// An enabled app is restarted to run the new code; a failed restart is
+    /// reported as [`AppRestart::Failed`]. Calls are serialized. If an update
+    /// fails part-way, calling again with the same bundle completes it.
     pub async fn update_app_coordinators(
         &self,
         installed_app_id: InstalledAppId,
@@ -162,8 +147,6 @@ impl Runtime {
             cells.push(cell_id);
         }
 
-        // The update has happened, so a failed restart is reported in the
-        // outcome rather than as an error: the caller has to enable the app.
         let restart = if app.status == AppStatus::Enabled {
             match self.restart_app(installed_app_id.clone()).await {
                 Ok(()) => AppRestart::Restarted,
@@ -239,9 +222,9 @@ fn integrity_mismatch(cell_id: &CellId, installed: &DnaDef, bundle: &DnaDef) -> 
         ));
     }
 
-    // A DNA hash covers only the modifiers and the integrity zomes. Given the
-    // cell's installed modifiers, the bundle's DNA must hash to exactly the
-    // cell's DNA hash.
+    // Cannot fail as of holochain 0.7.2, where the hash covers only the
+    // modifiers and the integrity zomes. Kept as a guard against a future
+    // change to what it covers.
     let bundle_dna = DnaDefHashed::from_content_sync(DnaDef {
         modifiers: installed.modifiers.clone(),
         ..bundle.clone()
